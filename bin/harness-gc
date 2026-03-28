@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# ========== harness-gc ==========
+# 熵管理/垃圾清理
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARNESS_DIR="${HARNESS_DIR:-.harness}"
+DRY_RUN=1
+MAX_CP=""
+MAX_AGE=""
+VERBOSE=0
+AGGRESSIVE=0
+COMPRESS=0
+
+usage() {
+    cat <<EOF
+Usage: harness gc [options]
+Options:
+  --dry-run          预览待清理项（默认）
+  --max-cp <n>      每任务最大检查点数
+  --max-age <n>     检查点最大保留天数
+  --verbose         显示详细信息
+  --aggressive       包含 tmp/ 目录清理
+  --compress         压缩 MEMORY.md（非核心内容归档到 memory-palace）
+  -h, --help         显示帮助
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run) DRY_RUN=1; shift ;;
+        --max-cp) MAX_CP="$2"; shift 2 ;;
+        --max-age) MAX_AGE="$2"; shift 2 ;;
+        --verbose) VERBOSE=1; shift ;;
+        --aggressive) AGGRESSIVE=1; shift ;;
+        --compress) COMPRESS=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) shift ;;
+    esac
+done
+
+source "${SCRIPT_DIR}/../lib/harness-core.sh"
+require_init
+
+# ========== MEMORY 压缩 ==========
+do_compress_memory() {
+    if [[ "$COMPRESS" != "1" ]]; then
+        return 0
+    fi
+    
+    [[ "$VERBOSE" == "1" ]] && log_info "Running MEMORY.md compression..."
+    
+    source "${SCRIPT_DIR}/../lib/harness-compress.sh"
+    compress_memory "MEMORY.md"
+}
+
+MAX_CP="${MAX_CP:-$(get_config max_checkpoints 10)}"
+MAX_AGE="${MAX_AGE:-$(get_config max_age_days 7)}"
+
+[[ "$VERBOSE" == "1" ]] && log_debug "GC config: max_cp=$MAX_CP max_age=$MAX_AGE days"
+
+# 创建 .trash 目录
+mkdir -p "${HARNESS_DIR}/.trash"
+
+DELETED_CP=0
+DELETED_REPORTS=0
+DELETED_TMP=0
+DELETED_TRASH=0
+
+# ========== 清理检查点（合并 age + count 逻辑，单次遍历） ==========
+cleanup_checkpoints() {
+    local cp_dir="$HARNESS_DIR/checkpoints"
+    [[ ! -d "$cp_dir" ]] && return
+    
+    local now=$(date +%s)
+    local age_seconds=$((MAX_AGE * 86400))
+    
+    # 第一次遍历：收集所有 checkpoint 元数据，按 task_id 分组
+    declare -A task_cps_map
+    
+    for dir in "$cp_dir"/*/; do
+        [[ -d "$dir" ]] || continue
+        local manifest="$dir/manifest.json"
+        [[ ! -f "$manifest" ]] && continue
+        
+        local cp_id=$(basename "$dir")
+        local task_id=$(has_jq && jq -r '.task_id' "$manifest" 2>/dev/null || echo "default")
+        local created_at=$(has_jq && jq -r '.created_at' "$manifest" 2>/dev/null || echo "")
+        
+        # 存储: task_id -> cp_id:created_at:dir_path
+        local entry="$cp_id:$created_at:$dir"
+        if [[ -z "${task_cps_map[$task_id]}" ]]; then
+            task_cps_map[$task_id]="$entry"
+        else
+            task_cps_map[$task_id]="${task_cps_map[$task_id]}"$'\n'"$entry"
+        fi
+    done
+    
+    # 第二次处理：对每个 task_id 分组，决定删除哪些
+    for task_id in "${!task_cps_map[@]}"; do
+        local cps_list="${task_cps_map[$task_id]}"
+        local cps_count=$(echo "$cps_list" | wc -l)
+        
+        # 需要保留的最新 checkpoint 数
+        local keep_count=$MAX_CP
+        # 按创建时间排序（最旧的在前）
+        local sorted=$(echo "$cps_list" | sort -t: -k2)
+        local to_delete_ids=""
+        
+        local line_num=0
+        while IFS=: read -r cp_id created_at dir_path; do
+            [[ -z "$cp_id" ]] && continue
+            ((line_num++)) || true
+            
+            # 判断是否超过保留天数
+            local should_delete_age=0
+            if [[ -n "$created_at" ]]; then
+                local created_ts
+                created_ts=$(date -d "$created_at" +%s 2>/dev/null) || true
+                if [[ -n "$created_ts" ]]; then
+                    local age=$((now - created_ts))
+                    [[ $age -gt $age_seconds ]] && should_delete_age=1
+                fi
+            fi
+            
+            # 判断是否超出数量限制（只删除最旧的超出部分）
+            local should_delete_count=0
+            if [[ $line_num -le $((cps_count - MAX_CP)) ]]; then
+                should_delete_count=1
+            fi
+            
+            # age 超限 或 count 超限 → 删除
+            if [[ "$should_delete_age" == "1" ]] || [[ "$should_delete_count" == "1" ]]; then
+                local reason=""
+                [[ "$should_delete_age" == "1" ]] && reason="age_exceeded"
+                [[ "$should_delete_count" == "1" ]] && reason="max_cp_exceeded:task=$task_id"
+                [[ -z "$reason" ]] && reason="gc"
+                
+                if [[ -d "$dir_path" ]]; then
+                    [[ "$VERBOSE" == "1" ]] && log_info "Removing checkpoint $cp_id ($reason)"
+                    if [[ "$DRY_RUN" == "0" ]]; then
+                        mv "$dir_path" "${HARNESS_DIR}/.trash/"
+                        gc_log "DELETE" "$cp_id" "$reason"
+                    fi
+                    ((DELETED_CP++)) || true
+                fi
+            fi
+        done <<< "$sorted"
+    done
+}
+
+# ========== 清理旧报告 ==========
+cleanup_old_reports() {
+    local reports_dir="$HARNESS_DIR/reports"
+    [[ ! -d "$reports_dir" ]] && return
+    
+    local retention=$(get_config report_retention_count 20)
+    local reports=()
+    
+    for r in "$reports_dir"/*.json; do
+        [[ -f "$r" ]] && reports+=("$r")
+    done
+    
+    if [[ ${#reports[@]} -gt $retention ]]; then
+        # 按修改时间排序（最旧的在前）
+        local sorted=($(ls -t "${reports[@]}" 2>/dev/null | tail -n $(( ${#reports[@]} - retention ))))
+        for r in "${sorted[@]}"; do
+            [[ -f "$r" ]] || continue
+            if [[ "$DRY_RUN" == "0" ]]; then
+                rm -f "$r"
+                gc_log "DELETE_REPORT" "$(basename "$r")" "retention_exceeded"
+            fi
+            ((DELETED_REPORTS++)) || true
+        done
+    fi
+}
+
+# ========== 清理 tmp ==========
+cleanup_tmp() {
+    local tmp_dir="$HARNESS_DIR/tmp"
+    [[ ! -d "$tmp_dir" ]] && return
+    [[ "$AGGRESSIVE" != "1" ]] && return
+    
+    local count=$(find "$tmp_dir" -type f 2>/dev/null | wc -l)
+    if [[ $count -gt 0 ]]; then
+        [[ "$VERBOSE" == "1" ]] && log_info "Removing $count tmp files"
+        if [[ "$DRY_RUN" == "0" ]]; then
+            find "$tmp_dir" -type f -delete 2>/dev/null
+            gc_log "CLEAN_TMP" "$tmp_dir" "aggressive_mode"
+        fi
+        DELETED_TMP=$count
+    fi
+}
+
+# ========== 清理 .trash（超过30天） ==========
+cleanup_trash() {
+    local trash_dir="${HARNESS_DIR}/.trash"
+    [[ ! -d "$trash_dir" ]] && return
+    
+    local now=$(date +%s)
+    local max_age_seconds=$((30 * 86400))
+    
+    for item in "$trash_dir"/*/; do
+        [[ -d "$item" ]] || continue
+        local age=$((now - $(stat -c %Y "$item" 2>/dev/null || echo $now)))
+        if [[ $age -gt $max_age_seconds ]]; then
+            [[ "$VERBOSE" == "1" ]] && log_info "Permanently removing trash: $(basename "$item")"
+            if [[ "$DRY_RUN" == "0" ]]; then
+                rm -rf "$item"
+            fi
+            ((DELETED_TRASH++)) || true
+        fi
+    done
+}
+
+# 执行清理
+log_info "Running GC (dry-run=$DRY_RUN)..."
+[[ "$DRY_RUN" == "1" ]] && log_info "[Dry run - no actual deletions]"
+
+do_compress_memory
+cleanup_checkpoints
+cleanup_old_reports
+cleanup_tmp
+cleanup_trash
+
+# 输出摘要
+echo ""
+echo "=== GC Summary ==="
+echo "Checkpoints deleted: $DELETED_CP"
+echo "Reports deleted: $DELETED_REPORTS"
+echo "Tmp files deleted: $DELETED_TMP"
+echo "Trash items removed: $DELETED_TRASH"
+[[ "$DRY_RUN" == "1" ]] && log_info "Run without --dry-run to execute cleanup."

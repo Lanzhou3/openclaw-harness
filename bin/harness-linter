@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# ========== harness-linter ==========
+# 配置 Linter：检查 SOUL.md、IDENTITY.md、AGENTS.md 规范
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARNESS_DIR="${HARNESS_DIR:-.harness}"
+STRICT=0
+FIX=0
+REPORT_FILE=""
+declare -a FILES_TO_CHECK=()
+VERBOSE=0
+
+# 全局统计
+TOTAL_ERRORS=0
+TOTAL_WARNINGS=0
+
+usage() {
+    cat <<EOF
+Usage: harness linter [options]
+Options:
+  --file <path>      指定检查文件（可多次使用）
+  --strict           严格模式（warning 也报错）
+  --fix              自动修复（创建 .orig 备份）
+  --report <path>    报告输出路径
+  -v, --verbose      显示详细信息
+  -h, --help         显示帮助
+
+Default files checked:
+  SOUL.md, IDENTITY.md, AGENTS.md
+EOF
+}
+
+# 解析参数
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --file) FILES_TO_CHECK+=("$2"); shift 2 ;;
+        --strict) STRICT=1; shift ;;
+        --fix) FIX=1; shift ;;
+        --report) REPORT_FILE="$2"; shift 2 ;;
+        -v|--verbose) VERBOSE=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) shift ;;
+    esac
+done
+
+# 默认检查文件
+if [[ ${#FILES_TO_CHECK[@]} -eq 0 ]]; then
+    FILES_TO_CHECK=("SOUL.md" "IDENTITY.md" "AGENTS.md")
+fi
+
+# 加载核心库
+source "${SCRIPT_DIR}/../lib/harness-core.sh" 2>/dev/null || true
+
+# ========== Linter 规则定义 ==========
+
+# SOUL.md 检查规则
+lint_soul() {
+    local file="$1"
+    local err_count=0
+    local warn_count=0
+    
+    if [[ ! -f "$file" ]]; then
+        echo "[WARN] $file not found, skipping"
+        return 0
+    fi
+    
+    # 检查：包含 ## 核心使命
+    if ! grep -q "^## 核心使命" "$file"; then
+        echo "[ERROR] SOUL.md must contain '## 核心使命' section"
+        err_count=$((err_count + 1))
+    fi
+    
+    # 检查：无占位符 [TODO]
+    local todos=$(grep -n "TODO" "$file" 2>/dev/null || true)
+    if [[ -n "$todos" ]]; then
+        echo "[WARN] SOUL.md contains TODO placeholders"
+        warn_count=$((warn_count + 1))
+    fi
+    
+    # 检查：无 [待补充]
+    local pending=$(grep -n "待补充" "$file" 2>/dev/null || true)
+    if [[ -n "$pending" ]]; then
+        echo "[WARN] SOUL.md contains '待补充' placeholders"
+        warn_count=$((warn_count + 1))
+    fi
+    
+    # 检查：包含 ## 铁律 或类似核心规则
+    local has_tielv=$(grep -q "^##.*铁律" "$file" && echo yes) || true
+    local has_h_tielv=$(grep -q "^###.*铁律" "$file" && echo yes) || true
+    if [[ -z "$has_tielv" ]] && [[ -z "$has_h_tielv" ]]; then
+        echo "[WARN] SOUL.md should contain a '铁律' (iron rules) section"
+        warn_count=$((warn_count + 1))
+    fi
+    
+    # 返回计数
+    TOTAL_ERRORS=$((TOTAL_ERRORS + err_count))
+    TOTAL_WARNINGS=$((TOTAL_WARNINGS + warn_count))
+    
+    if [[ "$err_count" -eq 0 ]] && [[ "$warn_count" -eq 0 ]]; then
+        echo "[OK] $file passed"
+    fi
+    
+    return 0
+}
+
+# IDENTITY.md 检查规则
+lint_identity() {
+    local file="$1"
+    local err_count=0
+    local warn_count=0
+    
+    if [[ ! -f "$file" ]]; then
+        echo "[WARN] $file not found, skipping"
+        return 0
+    fi
+    
+    # 检查：包含 name 字段
+    if ! grep -q "^-\s*\*\*Name:\*\*" "$file"; then
+        echo "[ERROR] IDENTITY.md must contain 'Name:' field"
+        err_count=$((err_count + 1))
+    fi
+    
+    # 检查：包含 汇报对象 或 汇报人
+    if ! grep -q "汇报对象\|汇报人\|reports.*to" "$file"; then
+        echo "[ERROR] IDENTITY.md must contain reporting target (汇报对象/汇报人)"
+        err_count=$((err_count + 1))
+    fi
+    
+    # 检查：无 [TODO]
+    local todos=$(grep -n "TODO" "$file" 2>/dev/null || true)
+    if [[ -n "$todos" ]]; then
+        echo "[WARN] IDENTITY.md contains TODO placeholders"
+        warn_count=$((warn_count + 1))
+    fi
+    
+    # 返回计数
+    TOTAL_ERRORS=$((TOTAL_ERRORS + err_count))
+    TOTAL_WARNINGS=$((TOTAL_WARNINGS + warn_count))
+    
+    if [[ "$err_count" -eq 0 ]] && [[ "$warn_count" -eq 0 ]]; then
+        echo "[OK] $file passed"
+    fi
+    
+    return 0
+}
+
+# AGENTS.md 检查规则
+lint_agents() {
+    local file="$1"
+    local err_count=0
+    local warn_count=0
+    
+    if [[ ! -f "$file" ]]; then
+        echo "[WARN] $file not found, skipping"
+        return 0
+    fi
+    
+    # 检查：包含 ## First Run
+    if ! grep -q "^## First Run" "$file"; then
+        echo "[ERROR] AGENTS.md must contain '## First Run' section"
+        err_count=$((err_count + 1))
+    fi
+    
+    # 检查：无过期 BOOTSTRAP 引用
+    local bootstrap=$(grep -n "BOOTSTRAP.md" "$file" 2>/dev/null || true)
+    if [[ -n "$bootstrap" ]]; then
+        echo "[WARN] AGENTS.md contains BOOTSTRAP.md reference (may be outdated)"
+        warn_count=$((warn_count + 1))
+    fi
+    
+    # 检查：包含 Session Startup 或类似启动流程
+    if ! grep -q "Session Startup\|session.*start\|心跳" "$file"; then
+        echo "[WARN] AGENTS.md should contain session startup guidance"
+        warn_count=$((warn_count + 1))
+    fi
+    
+    # 返回计数
+    TOTAL_ERRORS=$((TOTAL_ERRORS + err_count))
+    TOTAL_WARNINGS=$((TOTAL_WARNINGS + warn_count))
+    
+    if [[ "$err_count" -eq 0 ]] && [[ "$warn_count" -eq 0 ]]; then
+        echo "[OK] $file passed"
+    fi
+    
+    return 0
+}
+
+# ========== 主逻辑 ==========
+
+for file in "${FILES_TO_CHECK[@]}"; do
+    echo "=== Linting $file ==="
+    
+    # 根据文件名选择检查函数
+    case "$file" in
+        SOUL.md|*.SOUL.md)
+            lint_soul "$file"
+            ;;
+        IDENTITY.md|*.IDENTITY.md)
+            lint_identity "$file"
+            ;;
+        AGENTS.md|*.AGENTS.md)
+            lint_agents "$file"
+            ;;
+        *)
+            echo "[WARN] Unknown file type: $file, skipping"
+            ;;
+    esac
+    echo ""
+done
+
+# 输出摘要
+echo "=== Linter Summary ==="
+echo "Files checked: ${#FILES_TO_CHECK[@]}"
+echo "Errors: $TOTAL_ERRORS"
+echo "Warnings: $TOTAL_WARNINGS (strict mode: $STRICT)"
+
+# 生成报告
+if [[ -n "$REPORT_FILE" ]]; then
+    mkdir -p "$(dirname "$REPORT_FILE")"
+    cat > "$REPORT_FILE" <<EOF
+{
+  "report_id": "lint-$(date +%Y%m%d-%H%M%S)",
+  "timestamp": "$(date +%Y-%m-%dT%H:%M:%S%z)",
+  "files_checked": ${#FILES_TO_CHECK[@]},
+  "errors": $TOTAL_ERRORS,
+  "warnings": $TOTAL_WARNINGS,
+  "strict_mode": $STRICT,
+  "files": $(printf '%s\n' "${FILES_TO_CHECK[@]}" | jq -R . | jq -s . 2>/dev/null || echo "[]")
+}
+EOF
+    echo "Report: $REPORT_FILE"
+fi
+
+# 退出码
+if [[ $TOTAL_ERRORS -gt 0 ]]; then
+    exit 1
+elif [[ "$STRICT" == "1" ]] && [[ $TOTAL_WARNINGS -gt 0 ]]; then
+    exit 1
+fi
+exit 0

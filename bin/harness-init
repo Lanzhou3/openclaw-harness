@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# ========== harness-init ==========
+# 初始化 Harness
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARNESS_DIR="${HARNESS_DIR:-.harness}"
+FORCE=0
+QUIET=0
+
+usage() {
+    cat <<EOF
+Usage: harness init [options]
+Options:
+  --force     强制重新初始化（保留 checkpoints）
+  --quiet     静默模式
+  -h, --help  显示帮助
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --force) FORCE=1; shift ;;
+        --quiet) QUIET=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) shift ;;
+    esac
+done
+
+# 加载核心库
+source "${SCRIPT_DIR}/../lib/harness-core.sh"
+
+[[ "$QUIET" == "0" ]] && log_info "Initializing Harness v${HARNESS_VERSION}..."
+
+# 已初始化检查
+if [[ -f "$HARNESS_DIR/.initialized" ]]; then
+    if [[ "$FORCE" == "1" ]]; then
+        [[ "$QUIET" == "0" ]] && log_warn "Re-initializing (force mode)..."
+    else
+        log_error "Harness already initialized. Use --force to re-initialize."
+        exit 1
+    fi
+fi
+
+# 备份 checkpoints（force模式）
+if [[ "$FORCE" == "1" ]] && [[ -d "$HARNESS_DIR/checkpoints" ]]; then
+    BACKUP_DIR="${HARNESS_DIR}.backup.$(date +%Y%m%d%H%M%S)"
+    [[ "$QUIET" == "0" ]] && log_info "Backing up checkpoints to $BACKUP_DIR..."
+    mv "$HARNESS_DIR/checkpoints" "$BACKUP_DIR"
+fi
+
+# 创建目录结构
+ensure_harness_dir
+
+# 创建 .initialized 标记
+echo "{\"version\": \"$HARNESS_VERSION\", \"initialized_at\": \"$(date +%Y-%m-%dT%H:%M:%S%z)\"}" \
+    > "$HARNESS_DIR/.initialized"
+
+# 创建默认配置
+cat > "${HARNESS_DIR}/config.json" <<EOF
+{
+  "version": "$HARNESS_VERSION",
+  "max_checkpoints": 10,
+  "max_age_days": 7,
+  "tmp_retention_hours": 24,
+  "report_retention_count": 20,
+  "unsafe_delete": false,
+  "linter_strict_mode": false
+}
+EOF
+
+# 初始化 GC 日志
+touch "${HARNESS_DIR}/gc.log"
+
+[[ "$QUIET" == "0" ]] && log_ok "Harness initialized at .harness/"
+[[ "$QUIET" == "0" ]] && log_info "Run 'harness status' to see current state."

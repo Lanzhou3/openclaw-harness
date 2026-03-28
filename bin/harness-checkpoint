@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# ========== harness-checkpoint ==========
+# 检查点管理：创建/列出/恢复/删除
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARNESS_DIR="${HARNESS_DIR:-.harness}"
+ACTION=""
+LABEL=""
+CP_ID=""
+TASK_ID="default"
+FORCE=0
+FORMAT="table"
+TAGS=()
+
+usage() {
+    cat <<EOF
+Usage: harness checkpoint <action> [options]
+Actions:
+  create <label>    创建检查点
+    --tag <tag>     添加标签
+    --task <id>     关联任务ID
+  list              列出所有检查点
+    --task <id>     只显示指定任务
+    --format table|json
+  restore <cp-id>   恢复到检查点
+    --force         强制覆盖
+  delete <cp-id>   删除检查点
+    --force         跳过确认
+  show <cp-id>      显示详情
+Options:
+  -h, --help       显示帮助
+EOF
+}
+
+# 解析参数
+if [[ $# -lt 1 ]]; then
+    usage; exit 1
+fi
+
+ACTION="$1"; shift
+
+case "$ACTION" in
+    create)
+        if [[ $# -lt 1 ]]; then
+            log_error "create requires <label> argument"
+            exit 1
+        fi
+        LABEL="$1"; shift
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --tag) TAGS+=("$2"); shift 2 ;;
+                --task) TASK_ID="$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        ;;
+    list)
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --task) TASK_ID="$2"; shift 2 ;;
+                --format) FORMAT="$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        ;;
+    restore|delete|show)
+        if [[ $# -lt 1 ]]; then
+            log_error "$ACTION requires <cp-id> argument"
+            exit 1
+        fi
+        CP_ID="$1"; shift
+        [[ "$1" == "--force" ]] && FORCE=1
+        ;;
+    -h|--help) usage; exit 0 ;;
+    *) log_error "Unknown action: $ACTION"; usage; exit 1 ;;
+esac
+
+# 加载核心库
+source "${SCRIPT_DIR}/../lib/harness-core.sh"
+require_init
+
+# ========== 创建 ==========
+do_create() {
+    local label="$1"
+    local cp_id=$(generate_id)
+    local ts=$(date +%Y-%m-%dT%H:%M:%S%z)
+    local cp_dir="$HARNESS_DIR/checkpoints/$cp_id"
+    local tags_json="[]"
+    
+    if [[ ${#TAGS[@]} -gt 0 ]]; then
+        tags_json=$(printf '%s\n' "${TAGS[@]}" | jq -R . | jq -s .)
+    fi
+
+    mkdir -p "$cp_dir/files"
+
+    # 复制追踪文件（workspace中的md文件和yaml）
+    local tracked_files=("TASKS.md" "MEMORY.md" "AGENTS.md" "USER.md" "SOUL.md" "TOOLS.md" "IDENTITY.md")
+    for f in "${tracked_files[@]}"; do
+        if [[ -f "$f" ]]; then
+            cp "$f" "$cp_dir/files/"
+            log_debug "Saved: $f"
+        fi
+    done
+
+    # 生成 manifest
+    cat > "$cp_dir/manifest.json" <<EOF
+{
+  "cp_id": "$cp_id",
+  "task_id": "$TASK_ID",
+  "label": "$label",
+  "created_at": "$ts",
+  "tags": $tags_json,
+  "files": [
+$(for f in "${tracked_files[@]}"; do
+  if [[ -f "$f" ]]; then
+    echo "    {\"path\": \"$f\", \"size\": $(stat -c%s "$f" 2>/dev/null || echo 0), \"checksum\": \"$(file_checksum "$f")\"},"
+  fi
+done | sed '$ s/,$//')
+  ],
+  "parent_cp_id": null
+}
+EOF
+
+    # 记录到 GC 日志
+    gc_log "CREATE" "$cp_id" "label=$label"
+
+    log_ok "Checkpoint created: $cp_id"
+    log_info "Label: $label"
+    echo "$cp_id"
+}
+
+# ========== 列出 ==========
+do_list() {
+    local cp_dir="$HARNESS_DIR/checkpoints"
+    
+    if [[ ! -d "$cp_dir" ]] || [[ -z "$(ls -A "$cp_dir" 2>/dev/null)" ]]; then
+        log_info "No checkpoints found."
+        return
+    fi
+
+    if [[ "$FORMAT" == "json" ]]; then
+        local list="[]"
+        for dir in "$cp_dir"/*/; do
+            [[ -d "$dir" ]] || continue
+            local manifest="$dir/manifest.json"
+            if [[ -f "$manifest" ]]; then
+                local manifest_task=$(jq -r '.task_id' "$manifest" 2>/dev/null || echo "default")
+                [[ "$TASK_ID" != "default" && "$manifest_task" != "$TASK_ID" ]] && continue
+                list=$(jq --argjson item "$(cat "$manifest")" '. += [$item]' <<< "$list" 2>/dev/null || echo "$list")
+            fi
+        done
+        echo "$list" | jq .
+    else
+        printf "%-12s %-20s %-10s %s\n" "CP_ID" "LABEL" "TASK" "CREATED_AT"
+        printf "%-12s %-20s %-10s %s\n" "----------" "--------------------" "----------" "---------"
+        for dir in "$cp_dir"/*/; do
+            [[ -d "$dir" ]] || continue
+            local manifest="$dir/manifest.json"
+            if [[ -f "$manifest" ]] && has_jq; then
+                local id=$(jq -r '.cp_id' "$manifest")
+                local lb=$(jq -r '.label' "$manifest")
+                local tid=$(jq -r '.task_id' "$manifest")
+                local ct=$(jq -r '.created_at' "$manifest")
+                [[ "$TASK_ID" != "default" && "$tid" != "$TASK_ID" ]] && continue
+                printf "%-12s %-20s %-10s %s\n" "$id" "$lb" "$tid" "$ct"
+            fi
+        done
+    fi
+}
+
+# ========== 恢复 ==========
+do_restore() {
+    local cp_id="$1"
+    local cp_dir="$HARNESS_DIR/checkpoints/$cp_id"
+    local manifest="$cp_dir/manifest.json"
+
+    if [[ ! -d "$cp_dir" ]]; then
+        log_error "Checkpoint not found: $cp_id"
+        exit 1
+    fi
+
+    if [[ ! -f "$manifest" ]]; then
+        log_error "Manifest not found for $cp_id"
+        exit 1
+    fi
+
+    log_info "Restoring checkpoint $cp_id..."
+
+    # 恢复每个文件
+    if has_jq; then
+        local files=$(jq -r '.files[] | .path' "$manifest" 2>/dev/null)
+        for f in $files; do
+            if [[ -f "$cp_dir/files/$f" ]]; then
+                if [[ -f "$f" ]] && [[ "$FORCE" != "1" ]]; then
+                    log_warn "File exists: $f (use --force to overwrite)"
+                else
+                    cp "$cp_dir/files/$f" "./$f"
+                    log_debug "Restored: $f"
+                fi
+            fi
+        done
+    fi
+
+    gc_log "RESTORE" "$cp_id" "restored"
+    log_ok "Restored from checkpoint $cp_id"
+}
+
+# ========== 删除 ==========
+do_delete() {
+    local cp_id="$1"
+    local cp_dir="$HARNESS_DIR/checkpoints/$cp_id"
+
+    if [[ ! -d "$cp_dir" ]]; then
+        log_error "Checkpoint not found: $cp_id"
+        exit 1
+    fi
+
+    if [[ "$FORCE" != "1" ]]; then
+        echo -n "Delete checkpoint $cp_id? (y/N): "
+        read -r confirm
+        [[ "$confirm" != "y" ]] && [[ "$confirm" != "Y" ]] && exit 0
+    fi
+
+    # 归档到 .trash
+    local trash_dir="${HARNESS_DIR}/.trash"
+    mkdir -p "$trash_dir"
+    mv "$cp_dir" "$trash_dir/"
+
+    gc_log "DELETE" "$cp_id" "manual_delete"
+    log_ok "Deleted checkpoint $cp_id (archived to .trash)"
+}
+
+# ========== 显示 ==========
+do_show() {
+    local cp_id="$1"
+    local manifest="$HARNESS_DIR/checkpoints/$cp_id/manifest.json"
+
+    if [[ ! -f "$manifest" ]]; then
+        log_error "Checkpoint not found: $cp_id"
+        exit 1
+    fi
+
+    if has_jq; then
+        echo "=== Checkpoint: $cp_id ==="
+        jq '.' "$manifest"
+    else
+        cat "$manifest"
+    fi
+}
+
+# 执行对应动作
+case "$ACTION" in
+    create) do_create "$LABEL" ;;
+    list) do_list ;;
+    restore) do_restore "$CP_ID" ;;
+    delete) do_delete "$CP_ID" ;;
+    show) do_show "$CP_ID" ;;
+    *) log_error "Unknown action: $ACTION"; exit 1 ;;
+esac

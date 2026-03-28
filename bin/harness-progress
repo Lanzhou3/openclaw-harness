@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# ========== harness-progress ==========
+# 跨会话进度追踪
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARNESS_DIR="${HARNESS_DIR:-.harness}"
+
+# 加载核心库
+source "${SCRIPT_DIR}/../lib/harness-core.sh"
+
+PROGRESS_FILE="${HARNESS_DIR}/.agent-progress.json"
+
+# ========== 工具函数 ==========
+
+# 确保进度文件存在
+ensure_progress_file() {
+    if [[ ! -f "$PROGRESS_FILE" ]]; then
+        cat > "$PROGRESS_FILE" <<EOF
+{
+  "project": "$(basename "$(pwd)")",
+  "phase": "unknown",
+  "milestones": [],
+  "blockers": [],
+  "last_updated": "$(date +%Y-%m-%dT%H:%M:%S%z)"
+}
+EOF
+    fi
+}
+
+# 生成唯一ID
+generate_blocker_id() {
+    generate_id
+}
+
+# ========== 初始化里程碑 ==========
+init_milestones() {
+    ensure_progress_file
+    
+    # 如果里程碑为空，初始化默认值
+    local count=$(jq '.milestones | length' "$PROGRESS_FILE" 2>/dev/null || echo 0)
+    if [[ "$count" -eq 0 ]] && has_jq; then
+        local tmp=$(mktemp)
+        jq '.milestones = [
+            {"id": "foundation", "label": "基础骨架", "status": "completed"},
+            {"id": "progress", "label": "进度追踪", "status": "in_progress"},
+            {"id": "linter", "label": "Linter + Verify-Fix", "status": "pending"},
+            {"id": "gc", "label": "GC Agent 完善", "status": "pending"},
+            {"id": "docs", "label": "文档 + 示例", "status": "pending"}
+        ] | .last_updated = "'"$(date +%Y-%m-%dT%H:%M:%S%z)"'"' "$PROGRESS_FILE" > "$tmp" && mv "$tmp" "$PROGRESS_FILE"
+    fi
+}
+
+# ========== show ==========
+do_show() {
+    ensure_progress_file
+    init_milestones
+    
+    if [[ "$FORMAT" == "json" ]]; then
+        cat "$PROGRESS_FILE"
+    else
+        echo "=== Progress ==="
+        if has_jq; then
+            local project=$(jq -r '.project' "$PROGRESS_FILE")
+            local phase=$(jq -r '.phase' "$PROGRESS_FILE")
+            local updated=$(jq -r '.last_updated' "$PROGRESS_FILE")
+            
+            echo "Project:     $project"
+            echo "Phase:       $phase"
+            echo "Last Update: $updated"
+            
+            echo ""
+            echo "Milestones:"
+            local count=$(jq '.milestones | length' "$PROGRESS_FILE")
+            if [[ "$count" -gt 0 ]]; then
+                printf "  %-12s %-20s %-12s\n" "ID" "LABEL" "STATUS"
+                printf "  %-12s %-20s %-12s\n" "------------" "--------------------" "------------"
+                for i in $(seq 0 $((count - 1))); do
+                    local id=$(jq -r ".milestones[$i].id" "$PROGRESS_FILE")
+                    local label=$(jq -r ".milestones[$i].label" "$PROGRESS_FILE")
+                    local status=$(jq -r ".milestones[$i].status" "$PROGRESS_FILE")
+                    printf "  %-12s %-20s %-12s\n" "$id" "$label" "$status"
+                done
+            else
+                echo "  (none)"
+            fi
+            
+            echo ""
+            echo "Blockers:"
+            local bcount=$(jq '.blockers | length' "$PROGRESS_FILE")
+            if [[ "$bcount" -gt 0 ]]; then
+                printf "  %-12s %s\n" "ID" "DESCRIPTION"
+                printf "  %-12s %s\n" "------------" "-----------"
+                for i in $(seq 0 $((bcount - 1))); do
+                    local id=$(jq -r ".blockers[$i].id" "$PROGRESS_FILE")
+                    local desc=$(jq -r ".blockers[$i].description" "$PROGRESS_FILE")
+                    printf "  %-12s %s\n" "$id" "$desc"
+                done
+            else
+                echo "  (none)"
+            fi
+            
+            [[ "$VERBOSE" == "1" ]] && echo "" && cat "$PROGRESS_FILE" || true
+        else
+            if [[ "$FORMAT" == "json" ]]; then
+                # 降级：无 jq 时生成最小有效 JSON
+                echo "{"
+                echo "  \"project\": \"$(basename "$(pwd)")\","
+                echo "  \"phase\": \"unknown\","
+                echo "  \"milestones\": [],"
+                echo "  \"blockers\": [],"
+                echo "  \"note\": \"install jq for full JSON support\""
+                echo "}"
+            else
+                cat "$PROGRESS_FILE"
+            fi
+        fi
+    fi
+}
+
+# ========== set-phase ==========
+do_set_phase() {
+    local phase="$1"
+    ensure_progress_file
+    
+    if has_jq; then
+        local tmp=$(mktemp)
+        jq --arg phase "$phase" '.phase = $phase | .last_updated = "'"$(date +%Y-%m-%dT%H:%M:%S%z)"'"' "$PROGRESS_FILE" > "$tmp" && mv "$tmp" "$PROGRESS_FILE"
+        log_ok "Phase set to: $phase"
+    else
+        sed -i "s/\"phase\": \"[^\"]*\"/\"phase\": \"$phase\"/" "$PROGRESS_FILE"
+        log_ok "Phase set to: $phase"
+    fi
+}
+
+# ========== update ==========
+do_update() {
+    local key="$1"
+    local val="$2"
+    ensure_progress_file
+    
+    if has_jq; then
+        local tmp=$(mktemp)
+        jq --arg key "$key" --arg val "$val" '.[$key] = $val | .last_updated = "'"$(date +%Y-%m-%dT%H:%M:%S%z)"'"' "$PROGRESS_FILE" > "$tmp" && mv "$tmp" "$PROGRESS_FILE"
+        log_ok "$key = $val"
+    else
+        log_warn "update requires jq, skipping..."
+    fi
+}
+
+# ========== add-blocker ==========
+do_add_blocker() {
+    local desc="$1"
+    ensure_progress_file
+    
+    local id=$(generate_blocker_id)
+    local ts=$(date +%Y-%m-%dT%H:%M:%S%z)
+    
+    if has_jq; then
+        local tmp=$(mktemp)
+        jq --arg id "$id" --arg desc "$desc" --arg ts "$ts" \
+            '.blockers += [{"id": $id, "description": $desc, "created_at": $ts}] | .last_updated = $ts' \
+            "$PROGRESS_FILE" > "$tmp" && mv "$tmp" "$PROGRESS_FILE"
+        log_ok "Blocker added: $id"
+        echo "$id"
+    else
+        log_warn "add-blocker requires jq, skipping..."
+    fi
+}
+
+# ========== resolve-blocker ==========
+do_resolve_blocker() {
+    local id="$1"
+    ensure_progress_file
+    
+    if has_jq; then
+        local tmp=$(mktemp)
+        jq --arg id "$id" '.blockers = [.blockers[] | select(.id != $id)] | .last_updated = "'"$(date +%Y-%m-%dT%H:%M:%S%z)"'"' "$PROGRESS_FILE" > "$tmp" && mv "$tmp" "$PROGRESS_FILE"
+        log_ok "Blocker resolved: $id"
+    else
+        log_warn "resolve-blocker requires jq, skipping..."
+    fi
+}
+
+# ========== 主逻辑 ==========
+
+usage() {
+    cat <<EOF
+Usage: harness progress <action> [options]
+Actions:
+  show               显示当前进度
+  set-phase <phase>  设置当前阶段
+  update <key> <val>  更新进度字段
+  add-blocker <desc>  添加阻塞项
+  resolve-blocker <id>  解决阻塞项
+Options:
+  -v, --verbose      显示详细信息
+  -j, --json         JSON格式输出
+  -h, --help         显示帮助
+EOF
+}
+
+ACTION=""
+FORMAT="table"
+VERBOSE=0
+
+# 解析参数
+if [[ $# -lt 1 ]]; then
+    usage; exit 1
+fi
+
+ACTION="$1"; shift
+
+case "$ACTION" in
+    show)
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -v|--verbose) VERBOSE=1; shift ;;
+                -j|--json) FORMAT="json"; shift ;;
+                *) shift ;;
+            esac
+        done
+        do_show
+        ;;
+    set-phase)
+        [[ $# -lt 1 ]] && { log_error "set-phase requires <phase> argument"; exit 1; }
+        do_set_phase "$1"
+        ;;
+    update)
+        [[ $# -lt 2 ]] && { log_error "update requires <key> <value>"; exit 1; }
+        do_update "$1" "$2"
+        ;;
+    add-blocker)
+        [[ $# -lt 1 ]] && { log_error "add-blocker requires <description>"; exit 1; }
+        do_add_blocker "$1"
+        ;;
+    resolve-blocker)
+        [[ $# -lt 1 ]] && { log_error "resolve-blocker requires <id>"; exit 1; }
+        do_resolve_blocker "$1"
+        ;;
+    -h|--help) usage; exit 0 ;;
+    *) log_error "Unknown action: $ACTION"; usage; exit 1 ;;
+esac

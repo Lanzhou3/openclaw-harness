@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# ========== harness ==========
+# 统一CLI入口
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARNESS_DIR="${HARNESS_DIR:-.harness}"
+
+# 子命令
+COMMAND="${1:-}"
+shift 2>/dev/null || true
+
+usage() {
+    cat <<EOF
+harness - AI Agent Context Manager
+
+Usage: harness <command> [options]
+
+Commands:
+  init         Initialize Harness
+  status       Show Harness status
+  checkpoint   Manage checkpoints (create/list/restore/delete/show)
+  verify       Run verification checks
+  gc           Garbage collection & cleanup
+  progress     Track cross-session progress
+  linter       Check SOUL/IDENTITY/AGENTS configuration
+  fix          Auto-fix linter issues
+
+Examples:
+  harness init
+  harness checkpoint create "start phase-1"
+  harness checkpoint list
+  harness verify
+  harness gc --dry-run
+
+Run 'harness <command> --help' for more details.
+EOF
+}
+
+case "$COMMAND" in
+    init|status|checkpoint|verify|gc|progress|linter|fix)
+        # 加载核心库
+        source "${SCRIPT_DIR}/../lib/harness-core.sh"
+        source "${SCRIPT_DIR}/harness-${COMMAND}"
+        ;;
+    -h|--help|"")
+        usage
+        exit 0
+        ;;
+    *)
+        echo "harness: unknown command '$COMMAND'"
+        echo "Run 'harness --help' for usage."
+        exit 1
+        ;;
+esac

@@ -1,0 +1,17 @@
+# Runtime state - never commit
+.harness/
+.harness.backup*/
+*.skill
+
+# Temp files
+*.tmp
+*.log
+*.bak
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc

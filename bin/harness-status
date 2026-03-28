@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# ========== harness-status ==========
+# 查看 Harness 状态
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARNESS_DIR="${HARNESS_DIR:-.harness}"
+VERBOSE=0
+JSON=0
+SIZE=0
+
+usage() {
+    cat <<EOF
+Usage: harness status [options]
+Options:
+  -v, --verbose    显示详细信息
+  -j, --json       JSON格式输出
+  -s, --size       显示Harness目录大小
+  -h, --help       显示帮助
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -v|--verbose) VERBOSE=1; shift ;;
+        -j|--json) JSON=1; shift ;;
+        -s|--size) SIZE=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) shift ;;
+    esac
+done
+
+source "${SCRIPT_DIR}/../lib/harness-core.sh"
+
+if [[ ! -f "$HARNESS_DIR/.initialized" ]]; then
+    log_error "Harness not initialized. Run 'harness init' first."
+    exit 1
+fi
+
+# 读取基本信息
+VERSION=$(has_jq && jq -r '.version' "${HARNESS_DIR}/.initialized" 2>/dev/null || echo "1.0.0")
+INIT_TIME=$(has_jq && jq -r '.initialized_at' "${HARNESS_DIR}/.initialized" 2>/dev/null || echo "")
+
+# 统计
+CP_COUNT=$(find "$HARNESS_DIR/checkpoints" -maxdepth 1 -type d 2>/dev/null | wc -l)
+((CP_COUNT>0)) && ((CP_COUNT--))  # 减去自身目录
+
+REPORT_COUNT=$(find "$HARNESS_DIR/reports" -name "*.json" 2>/dev/null | wc -l)
+TASK_COUNT=$(find "$HARNESS_DIR/tasks" -maxdepth 1 -type d 2>/dev/null | wc -l)
+((TASK_COUNT>0)) && ((TASK_COUNT--))
+
+# 当前活跃任务
+ACTIVE_TASK=""
+if [[ -f "$HARNESS_DIR/tasks/active/meta.json" ]] && has_jq; then
+    ACTIVE_TASK=$(jq -r '.label // "unknown"' "${HARNESS_DIR}/tasks/active/meta.json" 2>/dev/null || echo "")
+fi
+
+# GC信息
+LAST_GC=""
+if [[ -f "$HARNESS_DIR/gc.log" ]]; then
+    LAST_GC=$(tail -1 "$HARNESS_DIR/gc.log" | cut -d'|' -f1 | tr -d '[]')
+fi
+
+# 目录大小
+if [[ "$SIZE" == "1" ]] || [[ "$VERBOSE" == "1" ]]; then
+    TOTAL_SIZE=$(du -sh "$HARNESS_DIR" 2>/dev/null | cut -f1 || echo "unknown")
+fi
+
+# 输出
+if [[ "$JSON" == "1" ]]; then
+    cat <<EOF
+{
+  "initialized": true,
+  "version": "$VERSION",
+  "initialized_at": "$INIT_TIME",
+  "checkpoints": $CP_COUNT,
+  "reports": $REPORT_COUNT,
+  "tasks": $TASK_COUNT,
+  "active_task": "$ACTIVE_TASK",
+  "last_gc": "$LAST_GC",
+  "total_size": "${TOTAL_SIZE:-N/A}"
+}
+EOF
+else
+    echo "=== Harness Status ==="
+    echo "Initialized:  yes (v$VERSION)"
+    echo "Directory:    $HARNESS_DIR"
+    [[ -n "$INIT_TIME" ]] && echo "Since:        $INIT_TIME"
+    echo ""
+    echo "Checkpoints:  $CP_COUNT"
+    echo "Reports:      $REPORT_COUNT"
+    echo "Tasks:        $TASK_COUNT"
+    [[ -n "$ACTIVE_TASK" ]] && echo "Active task: $ACTIVE_TASK"
+    [[ -n "$LAST_GC" ]] && echo "Last GC:     $LAST_GC"
+    
+    if [[ "$SIZE" == "1" ]] || [[ "$VERBOSE" == "1" ]]; then
+        echo "Size:         $TOTAL_SIZE"
+    fi
+    
+    if [[ "$VERBOSE" == "1" ]]; then
+        echo ""
+        echo "=== Subdirectories ==="
+        echo "checkpoints/: $(find "$HARNESS_DIR/checkpoints" -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ') dirs"
+        echo "reports/:     $REPORT_COUNT files"
+        echo "tasks/:       $TASK_COUNT dirs"
+        [[ -d "$HARNESS_DIR/tmp" ]] && echo "tmp/:         $(find "$HARNESS_DIR/tmp" -type f 2>/dev/null | wc -l) files"
+        [[ -d "${HARNESS_DIR}/.trash" ]] && echo ".trash/:      $(find "${HARNESS_DIR}/.trash" -type d 2>/dev/null | wc -l | tr -d ' ') dirs" || true
+    fi
+fi

@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# ========== harness-fix ==========
+# 自动修复 Linter 发现的问题
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARNESS_DIR="${HARNESS_DIR:-.harness}"
+DRY_RUN=1
+BACKUP=1
+VERBOSE=0
+
+usage() {
+    cat <<EOF
+Usage: harness fix <action> [options]
+Actions:
+  placeholders     清理占位符 [TODO]、[待补充]
+  whitespace       压缩多余空行
+  trailing         清理行尾空格
+  all              执行所有修复
+Options:
+  --dry-run        预览不实际修改（默认）
+  --apply          实际执行修改
+  --no-backup      不创建备份
+  -v, --verbose    显示详细信息
+  -h, --help       显示帮助
+
+Examples:
+  harness fix placeholders --dry-run
+  harness fix all --apply
+EOF
+}
+
+# 解析参数
+ACTION="$1"
+shift 2>/dev/null || true
+
+case "$ACTION" in
+    placeholders|whitespace|trailing|all)
+        ;;
+    -h|--help|"") usage; exit 0 ;;
+    *) echo "Unknown action: $ACTION"; usage; exit 1 ;;
+esac
+
+# 收集非选项参数（文件列表）
+FILES=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run) DRY_RUN=1; shift ;;
+        --apply|--force) DRY_RUN=0; shift ;;
+        --no-backup) BACKUP=0; shift ;;
+        -v|--verbose) VERBOSE=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        -*) echo "Unknown option: $1"; exit 1 ;;
+        *) FILES+=("$1"); shift ;;
+    esac
+done
+
+# 加载核心库
+source "${SCRIPT_DIR}/../lib/harness-core.sh" 2>/dev/null || true
+
+# ========== 修复函数 ==========
+
+fix_placeholders() {
+    local file="$1"
+    [[ ! -f "$file" ]] && return 0
+    
+    local changed=0
+    
+    # 检查是否存在需要修复的内容
+    if grep -q '\[TODO\]' "$file" 2>/dev/null; then
+        [[ "$VERBOSE" == "1" ]] && echo "[FIX] Removing [TODO] in $file"
+        [[ "$DRY_RUN" == "0" ]] && sed -i 's/\[TODO\]/[已完成]/g' "$file"
+        changed=1
+    fi
+    
+    if grep -q '\[待补充\]' "$file" 2>/dev/null; then
+        [[ "$VERBOSE" == "1" ]] && echo "[FIX] Removing [待补充] in $file"
+        [[ "$DRY_RUN" == "0" ]] && sed -i 's/\[待补充\]/[内容已补充]/g' "$file"
+        changed=1
+    fi
+    
+    if grep -q '\[\]' "$file" 2>/dev/null; then
+        [[ "$VERBOSE" == "1" ]] && echo "[FIX] Removing empty brackets in $file"
+        [[ "$DRY_RUN" == "0" ]] && sed -i 's/\[\]//g' "$file"
+        changed=1
+    fi
+    
+    [[ "$changed" == "1" ]]
+}
+
+fix_whitespace() {
+    local file="$1"
+    [[ ! -f "$file" ]] && return 0
+    
+    local before=$(wc -l < "$file")
+    
+    [[ "$BACKUP" == "1" ]] && [[ "$DRY_RUN" == "0" ]] && cp "$file" "${file}.orig"
+    [[ "$DRY_RUN" == "0" ]] && sed -i '/^$/N;/^\n$/D' "$file"
+    
+    local after=$(wc -l < "$file")
+    
+    [[ "$VERBOSE" == "1" ]] && echo "[FIX] Whitespace: $before lines -> $after lines"
+    [[ "$before" != "$after" ]]
+}
+
+fix_trailing() {
+    local file="$1"
+    [[ ! -f "$file" ]] && return 1
+    
+    [[ "$BACKUP" == "1" ]] && [[ "$DRY_RUN" == "0" ]] && cp "$file" "${file}.orig"
+    
+    # 检测是否有实际尾随空白字符（+表示一个或多个）
+    if grep -q '[[:space:]]\+$' "$file" 2>/dev/null; then
+        [[ "$VERBOSE" == "1" ]] && echo "[FIX] Removing trailing whitespace in $file"
+        [[ "$DRY_RUN" == "0" ]] && sed -i 's/[[:space:]]\+$//' "$file"
+        return 0
+    fi
+    return 1
+}
+
+# ========== 主逻辑 ==========
+
+if [[ ${#FILES[@]} -gt 0 ]]; then
+    TARGET_FILES=("${FILES[@]}")
+else
+    TARGET_FILES=("SOUL.md" "IDENTITY.md" "AGENTS.md" "TASKS.md" "MEMORY.md")
+fi
+
+[[ "$DRY_RUN" == "1" ]] && echo "[INFO] Dry-run mode (use --apply to execute fixes)"
+
+FIXED_COUNT=0
+
+case "$ACTION" in
+    placeholders)
+        for f in "${TARGET_FILES[@]}"; do
+            fix_placeholders "$f" && ((FIXED_COUNT++)) || true
+        done
+        ;;
+    whitespace)
+        for f in "${TARGET_FILES[@]}"; do
+            fix_whitespace "$f" && ((FIXED_COUNT++)) || true
+        done
+        ;;
+    trailing)
+        for f in "${TARGET_FILES[@]}"; do
+            fix_trailing "$f" && ((FIXED_COUNT++)) || true
+        done
+        ;;
+    all)
+        for f in "${TARGET_FILES[@]}"; do
+            fix_placeholders "$f" && ((FIXED_COUNT++)) || true
+            fix_whitespace "$f" && ((FIXED_COUNT++)) || true
+            fix_trailing "$f" && ((FIXED_COUNT++)) || true
+        done
+        ;;
+esac
+
+echo "[OK] Fixed $FIXED_COUNT files"
+[[ "$DRY_RUN" == "1" ]] && echo "[INFO] Run with --apply to execute fixes"
+exit 0

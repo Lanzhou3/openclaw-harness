@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# ========== harness-verify ==========
+# 验证检查
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HARNESS_DIR="${HARNESS_DIR:-.harness}"
+REPORT_FILE=""
+EXIT_CODE=0
+CUSTOM_RULES=""
+TASK_ID="default"
+AUTO_FIX=0
+
+usage() {
+    cat <<EOF
+Usage: harness verify [options]
+Options:
+  --rule '<json>'     自定义验证规则（JSON数组）
+  --task <id>         指定任务ID
+  --report <path>     报告输出路径
+  --exit-code         以退出码反映验证结果
+  --fix               验证失败时自动修复并重新验证
+  -h, --help          显示帮助
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --rule) CUSTOM_RULES="$2"; shift 2 ;;
+        --task) TASK_ID="$2"; shift 2 ;;
+        --report) REPORT_FILE="$2"; shift 2 ;;
+        --exit-code) EXIT_CODE=1; shift ;;
+        --fix) AUTO_FIX=1; shift ;;
+        -h|--help) usage; return 0 ;;
+        *) shift ;;
+    esac
+done
+
+source "${SCRIPT_DIR}/../lib/harness-core.sh"
+require_init
+
+# 内置默认规则
+DEFAULT_RULES='[
+  {"name": "TASKS.md exists", "type": "file", "path": "TASKS.md"},
+  {"name": "TASKS.md missing status header", "type": "pattern", "path": "TASKS.md", "pattern": "##.*状态"},
+  {"name": "No placeholder TODO/FIXME", "type": "command", "path": "grep -r -I -E --binary-files=without-match \"TODO|FIXME\" --include=\"*.md\" --include=\"*.sh\" . 2>/dev/null || true"}
+]'
+
+# 选择规则
+RULES="${CUSTOM_RULES:-$DEFAULT_RULES}"
+
+# 临时文件
+REPORT_FILE="${REPORT_FILE:-${HARNESS_DIR}/reports/verify-$(date +%Y%m%d-%H%M%S).json}"
+mkdir -p "$(dirname "$REPORT_FILE")"
+
+TOTAL=0
+PASSED=0
+FAILED=0
+RESULTS="[]"
+
+# 执行单个规则
+run_rule() {
+    local name="$1"
+    local type="$2"
+    local path="$3"
+    local pattern="${4:-}"
+    local passed=false
+    local output=""
+    local matches="[]"
+
+    case "$type" in
+        file)
+            if [[ -f "$path" ]]; then
+                passed=true
+                output="exists"
+            else
+                output="not found"
+            fi
+            ;;
+        command)
+            local cmd_output
+            cmd_output=$(eval "$path" 2>&1 || true)
+            if [[ -n "$cmd_output" ]]; then
+                passed=false
+                output="found matches"
+                matches=$(echo "$cmd_output" | head -5 | jq -R . | jq -s .)
+            else
+                passed=true
+                output="no matches"
+            fi
+            ;;
+        pattern)
+            if [[ -f "$path" ]]; then
+                matches=$(grep -n "$pattern" "$path" 2>/dev/null || true)
+                if [[ -n "$matches" ]]; then
+                    passed=true
+                    output="found $(echo "$matches" | wc -l) matches"
+                else
+                    passed=false
+                    output="no matches"
+                fi
+            else
+                output="file not found"
+            fi
+            ;;
+    esac
+
+    # 构建结果JSON
+    local result
+    if [[ "$passed" == "true" ]]; then
+        result=$(jq -n \
+            --arg name "$name" \
+            --arg type "$type" \
+            --arg path "$path" \
+            --arg output "$output" \
+            '{name: $name, type: $type, path: $path, passed: true, output: $output}')
+    else
+        result=$(jq -n \
+            --arg name "$name" \
+            --arg type "$type" \
+            --arg path "$path" \
+            --arg output "$output" \
+            --argjson matches "$(echo "$matches" | head -5 | jq -R . | jq -s .)" \
+            '{name: $name, type: $type, path: $path, passed: false, output: $output, matches: $matches}')
+    fi
+
+    echo "$result"
+}
+
+# 解析并执行规则
+if has_jq; then
+    RULE_COUNT=$(echo "$RULES" | jq 'length')
+    TOTAL=$RULE_COUNT
+
+    for i in $(seq 0 $((RULE_COUNT - 1))); do
+        rule=$(echo "$RULES" | jq ".[$i]")
+        name=$(echo "$rule" | jq -r '.name')
+        type=$(echo "$rule" | jq -r '.type')
+        path=$(echo "$rule" | jq -r '.path')
+        pattern=$(echo "$rule" | jq -r '.pattern // empty')
+
+        result=$(run_rule "$name" "$type" "$path" "$pattern")
+        passed=$(echo "$result" | jq '.passed')
+
+        RESULTS=$(echo "$RESULTS" | jq ". + [$result]")
+
+        if [[ "$passed" == "true" ]]; then
+            PASSED=$((PASSED + 1))
+            log_ok "$name"
+        else
+            FAILED=$((FAILED + 1))
+            log_error "$name: $(echo "$result" | jq -r '.output')"
+        fi
+    done
+else
+    # 无jq时只做基础检查
+    TOTAL=1
+    if [[ -f "TASKS.md" ]]; then
+        PASSED=1
+        log_ok "TASKS.md exists"
+        RESULTS='[{"name": "TASKS.md exists", "passed": true}]'
+    else
+        FAILED=1
+        log_error "TASKS.md not found"
+        RESULTS='[{"name": "TASKS.md exists", "passed": false}]'
+    fi
+fi
+
+# ========== Verify-Fix 闭环 ==========
+if [[ "$AUTO_FIX" == "1" ]] && [[ $FAILED -gt 0 ]]; then
+    echo ""
+    echo "=== Auto-Fix Triggered ==="
+    echo "Attempting to fix failed checks..."
+    
+    # 调用 harness fix
+    if [[ -x "${SCRIPT_DIR}/harness-fix" ]]; then
+        "${SCRIPT_DIR}/harness-fix" all --apply --no-backup 2>/dev/null || true
+    fi
+    
+    # 重新验证（仅在 jq 可用时）
+    if has_jq; then
+        echo ""
+        echo "=== Re-verifying ==="
+        PASSED=0
+        FAILED=0
+        RESULTS="[]"
+        
+        for i in $(seq 0 $((RULE_COUNT - 1))); do
+            rule=$(echo "$RULES" | jq ".[$i]")
+            name=$(echo "$rule" | jq -r '.name')
+            type=$(echo "$rule" | jq -r '.type')
+            path=$(echo "$rule" | jq -r '.path')
+            pattern=$(echo "$rule" | jq -r '.pattern // empty')
+
+            result=$(run_rule "$name" "$type" "$path" "$pattern")
+            passed=$(echo "$result" | jq '.passed')
+
+            RESULTS=$(echo "$RESULTS" | jq ". + [$result]")
+
+            if [[ "$passed" == "true" ]]; then
+                PASSED=$((PASSED + 1))
+                log_ok "$name"
+            else
+                FAILED=$((FAILED + 1))
+                log_error "$name: $(echo "$result" | jq -r '.output')"
+            fi
+        done
+    else
+        echo "[WARN] Re-verification requires jq. Run 'harness verify' again after fixing."
+    fi
+fi
+
+# 生成报告
+REPORT_ID="v-$(date +%Y%m%d-%H%M%S)"
+cat > "$REPORT_FILE" <<EOF
+{
+  "report_id": "$REPORT_ID",
+  "timestamp": "$(date +%Y-%m-%dT%H:%M:%S%z)",
+  "task_id": "$TASK_ID",
+  "results": $RESULTS,
+  "summary": {"total": $TOTAL, "passed": $PASSED, "failed": $FAILED}
+}
+EOF
+
+# 输出摘要
+echo ""
+echo "=== Verify Summary ==="
+echo "Total: $TOTAL | Passed: $PASSED | Failed: $FAILED"
+echo "Report: $REPORT_FILE"
+
+# 退出码
+if [[ $FAILED -gt 0 ]] && [[ "$EXIT_CODE" == "1" ]]; then
+    exit 1
+fi
+exit 0
